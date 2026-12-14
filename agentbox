@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Usage: agentbox [command...]           (run from the top of a clean git repo) new VM from the base with a
+#                                        git clone of the repo; deleted on exit. Only commits cross the boundary.
+#        agentbox --mount [command...]   new VM from the base, $PWD mounted read-write; deleted on exit
+#        agentbox base                   (re)build the base image (agentbox-base)
+#        agentbox ls                     list agentbox VMs; orphans (owner gone) are offered for cleanup at start
+#        agentbox fetch [--vm NAME]               clone mode, on the host: VM branches → agentbox-<id>/<branch>
+#        agentbox push [--vm NAME] <branch>...    clone mode, on the host: host branches → VM
+#        agentbox attach [--vm NAME] [command...] run in an existing VM of this project dir; an orphan is
+#                                                 adopted (started if needed, deleted on exit like a normal run)
+#        agentbox -h|--help              show this help
+set -euo pipefail
+
+# print the usage comment above
+case "${1:-}" in -h|--help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;; esac
+
+# Agent config shared by all VMs, writable by the agents (linked to default paths in the guest)
+CFG="$HOME/.config/agentbox"
+mkdir -p "$CFG"/{copilot,claude,opencode,pi}
+CFG_MOUNTS="$CFG/copilot:w,$CFG/claude:w,$CFG/opencode:w,$CFG/pi:w"
+
+# Defaults from this repo; a copy in $CFG (not mounted into VMs) replaces each one
+SRC="$(dirname "$(readlink -f "$0")")"
+TEMPLATE="$CFG/agent-vm.yaml"; [ -f "$TEMPLATE" ] || TEMPLATE="$SRC/agent-vm.yaml"
+TMUX_CONF="$CFG/tmux.conf"; [ -f "$TMUX_CONF" ] || TMUX_CONF="$SRC/tmux.conf"
+
+die() { echo "agentbox: $*" >&2; exit 1; }
+vm_exists() { limactl list -q 2>/dev/null | grep -qx "${1:-$NAME}"; }
+
+# Agentbox VMs (those with agentbox.meta), tab-separated: name, status, owner (alive|orphan), mode, remote, project dir.
+# Orphan: the owner pid is dead, or reused by something that isn't agentbox.
+agentbox_vms() {
+  local name status dir pid pwd mode remote owner
+  limactl list -f $'{{.Name}}\t{{.Status}}\t{{.Dir}}' 2>/dev/null | while IFS=$'\t' read -r name status dir; do
+    [ -f "$dir/agentbox.meta" ] || continue
+    { read -r pid; read -r pwd; read -r mode; read -r remote; } <"$dir/agentbox.meta"
+    pid="${pid#pid=}" remote="${remote#remote=}"
+    owner=orphan
+    if [ -n "$pid" ] && tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q agentbox; then owner=alive; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$owner" "${mode#mode=}" "${remote:--}" "${pwd#pwd=}"
+  done
+}
+
+# The agentbox VM of this project dir (physical path) matching awk condition $1 on the agentbox_vms columns,
+# or the one named $2 of those; prints its agentbox_vms line. $3 describes the VMs in messages.
+pick_vm() {
+  local here vms n s o m r d
+  here="$(pwd -P)"
+  vms="$(agentbox_vms | awk -F'\t' "$1" | while IFS=$'\t' read -r n s o m r d; do
+    if [ "$(cd "$d" 2>/dev/null && pwd -P)" = "$here" ]; then printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$s" "$o" "$m" "$r" "$d"; fi
+  done)"
+  [ -z "$2" ] || vms="$(awk -F'\t' -v n="$2" '$1 == n' <<<"$vms")"
+  [ -n "$vms" ] || die "no $3 VM ${2:+named $2 }for this directory (see 'agentbox ls')"
+  if [ "$(wc -l <<<"$vms")" -gt 1 ]; then
+    echo "agentbox: several $3 VMs for this directory; pick one with --vm NAME:" >&2
+    cut -f1-4 <<<"$vms" | column -t -s $'\t' | sed 's/^/  /' >&2
+    exit 1
+  fi
+  printf '%s\n' "$vms"
+}
+
+# Shrink the base: drop caches, then free unused blocks. If / can't be trimmed (no discard support),
+# free space is zero-filled instead, but only if the disk is repacked (else it would just grow).
+# shellcheck disable=SC2016 # expanded in the guest
+BASE_CLEANUP='
+  sudo apt-get clean
+  sudo rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache/go-build /root/go/pkg/mod \
+    "$HOME/.npm" "$HOME/.cache/go-build" "$HOME/go/pkg/mod"
+  sudo journalctl --vacuum-time=1s
+  # fstrim -a silently skips devices without discard support; a single path fails instead
+  if ! sudo fstrim -v / && [ "$ZEROFILL" = 1 ]; then
+    echo "fstrim / failed; zero-filling free space"
+    sudo dd if=/dev/zero of=/var/tmp/agentbox-zero bs=1M status=none 2>/dev/null || true
+    sudo rm -f /var/tmp/agentbox-zero
+    sync
+  fi
+'
+
+# qemu-img convert drops unused and zeroed clusters; only qcow2 disks are repacked.
+can_repack() {
+  command -v qemu-img >/dev/null && [ "$(qemu-img info -U "$1" | sed -n 's/^file format: //p')" = qcow2 ]
+}
+
+# Build agentbox-base-new, then swap it in; on failure the old agentbox-base is kept.
+build_base() {
+  local new=agentbox-base-new dir repack=0
+  if vm_exists "$new"; then limactl delete -f "$new"; fi
+  trap 'limactl delete -f agentbox-base-new >/dev/null 2>&1 || true' EXIT
+  trap 'exit 1' INT TERM HUP
+  limactl create --tty=false --name "$new" --param configDir="$CFG" \
+    --mount-only "$CFG_MOUNTS" "$TEMPLATE"
+  # provisioning can outlast Lima's 10 min default, e.g. in a nested VM
+  limactl start --tty=false --timeout 45m "$new"
+  # limactl start succeeds even if a provision script failed
+  limactl shell --workdir / "$new" test -e /var/lib/agentbox/installed </dev/null ||
+    die "a provision script in $TEMPLATE failed; old base kept"
+  dir="$(limactl list -f '{{.Dir}}' "$new")"
+  if can_repack "$dir/disk"; then repack=1; else echo "agentbox: no qemu-img or not qcow2; base disk not repacked" >&2; fi
+  limactl shell --workdir / "$new" env ZEROFILL=$repack sh -ec "$BASE_CLEANUP" </dev/null
+  limactl stop "$new"
+  if [ $repack = 1 ]; then
+    # -c: ~2.4x smaller (6.9 → 2.9 GiB here), faster clones, same boot time; costs ~2.5 min per build
+    qemu-img convert -c -O qcow2 "$dir/disk" "$dir/disk.new" ||
+      { rm -f "$dir/disk.new"; die "repacking the base disk failed; old base kept"; }
+    mv -f "$dir/disk.new" "$dir/disk"
+  fi
+  # Lima 2.2.1 rename/clone recreate subdirs with mode 000, which breaks later clones;
+  # sock/ only holds forwarded sockets and is recreated on start.
+  rm -rf "$dir/sock"
+  date +%s >"$dir/agentbox-built"
+  trap - EXIT INT TERM HUP
+  if vm_exists agentbox-base; then limactl delete -f agentbox-base; fi
+  limactl rename "$new" agentbox-base
+}
+
+if [ "${1:-}" = base ]; then
+  [ $# = 1 ] || die "usage: agentbox base"
+  build_base
+  exit 0
+fi
+if [ "${1:-}" = ls ]; then
+  [ $# = 1 ] || die "usage: agentbox ls"
+  { printf 'NAME\tSTATUS\tOWNER\tMODE\tREMOTE\tPROJECT\n'; agentbox_vms; } | column -t -s $'\t'
+  exit 0
+fi
+
+SLUG="$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-\n' '-')"
+ID="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+# short slug: Lima's UNIX socket paths under ~/.lima/<name>/ have a length limit
+NAME="agent-${SLUG:0:20}-$ID"
+REMOTE="agentbox-$ID"  # host remote for this VM; empty in mount mode
+
+MOUNT=0
+SUB=""
+case "${1:-}" in
+  --mount) MOUNT=1; REMOTE=""; shift ;;
+  fetch|push|attach) SUB="$1"; shift ;;
+esac
+
+vm_sh() { limactl shell --workdir / "$NAME" sh -ec "$@" </dev/null; }  # no stdin: no tty, so 2>/dev/null works
+
+# Host-side git talking to the VM clone: no hooks, no ext:: transport, ssh via Lima's config.
+vm_git() {
+  GIT_SSH_COMMAND="ssh -F $(printf %q "$(limactl list --format '{{.SSHConfigFile}}' "$NAME")")" \
+    git -c core.hooksPath=/dev/null -c protocol.ext.allow=never "$@"
+}
+
+# fetch/push: talk to the live clone-mode VM of this project dir; attach: any VM of it (--vm NAME picks one)
+if [ -n "$SUB" ]; then
+  want=""
+  if [ "${1:-}" = --vm ]; then [ $# -ge 2 ] || die "--vm needs a VM name"; want="$2"; shift 2; fi
+fi
+if [ "$SUB" = fetch ] || [ "$SUB" = push ]; then
+  # shellcheck disable=SC2016 # awk condition
+  vm="$(pick_vm '$3 == "alive" && $4 == "clone"' "$want" "live clone-mode")" || exit 1
+  IFS=$'\t' read -r NAME _ _ _ REMOTE _ <<<"$vm"
+  case "$SUB" in
+    fetch) [ $# = 0 ] || die "usage: agentbox fetch [--vm NAME]"; vm_git fetch "$REMOTE" ;;
+    push) [ $# -gt 0 ] || die "usage: agentbox push [--vm NAME] <branch>..."; vm_git push "$REMOTE" "$@" ;;
+  esac
+  exit 0
+fi
+if [ "$SUB" = attach ]; then
+  vm="$(pick_vm 1 "$want" agentbox)" || exit 1
+  IFS=$'\t' read -r NAME status owner mode REMOTE dir <<<"$vm"
+  REMOTE="${REMOTE#-}"
+  cd "$dir"  # the VM's project path, in case $PWD reaches it through a symlink
+  [ "$mode" = mount ] && MOUNT=1  # prints the mount warning below
+  # Orphan: adopt it, so it is cleaned up on exit like a normal run. Owner alive: just run in it.
+  if [ "$owner" = orphan ]; then
+    [ "$status" = Running ] || limactl start --tty=false "$NAME"
+    sed -i "1s/.*/pid=$$/" "$(limactl list -f '{{.Dir}}' "$NAME")/agentbox.meta"
+    trap 'destroy_vm || true' EXIT
+    trap 'exit 1' INT TERM HUP
+  fi
+fi
+
+check_repo() {
+  local top
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not a git repo; use --mount"
+  [ "$top" = "$(pwd -P)" ] || die "not the top level of a git repo"
+  [ -f .git ] && die ".git is a file (worktree/submodule); not supported in clone mode"
+  [ -e .git/objects/info/alternates ] && die "repos using alternates are not supported in clone mode"
+  [ "$(git rev-parse --is-shallow-repository)" = false ] || die "shallow repos are not supported in clone mode"
+  git rev-parse -q --verify HEAD >/dev/null || die "the repo has no commits; commit first or use --mount"
+  BRANCH="$(git symbolic-ref -q --short HEAD)" || die "detached HEAD; check out a branch first"
+  if [ -n "$(git status --porcelain)" ]; then
+    git status --short >&2
+    die "uncommitted changes. Only commits cross the VM boundary, in both directions;" \
+      "commit them, 'git stash -u', or use --mount"
+  fi
+}
+
+# Destroy VM $NAME of the project in $PWD. Clone mode (remote $REMOTE exists): fetch, confirm uncommitted
+# VM changes, save unmerged VM branches as saved/agentbox*/<branch>; if any of that fails or is declined,
+# the VM and remote are kept (orphan). Called with set -e off (from `||`), so every step is checked.
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+destroy_vm() {
+  local dirty ok ref b n dst
+  if [ -n "$REMOTE" ] && git remote get-url "$REMOTE" >/dev/null 2>&1; then
+    local keep="agentbox: VM $NAME and remote $REMOTE kept (orphan)"
+    vm_git fetch -q "$REMOTE" || { echo "agentbox: fetch failed; $keep" >&2; return 1; }
+    dirty="$(vm_sh 'git -C "$1" status --porcelain' sh "$PWD")" ||
+      { echo "agentbox: cannot read VM clone status; $keep" >&2; return 1; }
+    if [ -n "$dirty" ]; then
+      echo "Uncommitted changes in the VM clone (will be lost):" >&2
+      head -n 20 <<<"$dirty" >&2
+      ok=""
+      [ -t 0 ] && read -r -p "Delete $NAME anyway? [y/N] " ok
+      [ "$ok" = y ] || [ "$ok" = Y ] || { echo "$keep" >&2; return 1; }
+    fi
+    while read -r ref; do
+      b="${ref#"refs/remotes/$REMOTE/"}"
+      [ "$b" = HEAD ] && continue
+      [ -n "$(git for-each-ref --contains "$ref" refs/heads)" ] && continue
+      n=1; dst="saved/agentbox/$b"
+      while git show-ref -q --verify "refs/heads/$dst"; do n=$((n + 1)); dst="saved/agentbox-$n/$b"; done
+      git branch -q --no-track "$dst" "$ref" || { echo "agentbox: cannot save $ref; $keep" >&2; return 1; }
+      echo "agentbox: saved unmerged VM commits: $dst" >&2
+    done < <(git for-each-ref --format='%(refname)' "refs/remotes/$REMOTE/")
+  fi
+  if vm_exists; then
+    limactl delete -f "$NAME" >/dev/null 2>&1 || { echo "agentbox: failed to delete VM $NAME" >&2; return 1; }
+  fi
+  if [ -n "$REMOTE" ] && git remote get-url "$REMOTE" >/dev/null 2>&1; then git remote remove "$REMOTE"; fi
+}
+
+# Offer to destroy orphaned VMs, each in its project dir (clone mode: started first, so it can be fetched).
+clean_orphans() {
+  local orphans ok name status owner mode remote dir NAME REMOTE
+  orphans="$(agentbox_vms | awk -F'\t' '$3 == "orphan"')"
+  [ -n "$orphans" ] || return 0
+  echo "agentbox: orphaned VMs (their agentbox process is gone):" >&2
+  cut -f1,4,6 <<<"$orphans" | sed 's/^/  /' >&2
+  [ -t 0 ] || { echo "agentbox: no terminal; leaving them (see 'agentbox ls')" >&2; return 0; }
+  read -r -p "Clean up $(wc -l <<<"$orphans") orphaned VM(s)? [Y/n] " ok || return 0
+  case "$ok" in ""|y|Y) ;; *) return 0 ;; esac
+  while IFS=$'\t' read -r -u 3 name status owner mode remote dir; do
+    NAME="$name" REMOTE="${remote#-}"
+    (
+      if [ "$mode" = clone ]; then
+        cd "$dir" 2>/dev/null && git rev-parse --git-dir >/dev/null 2>&1 ||
+          { echo "agentbox: $dir is gone or not a git repo; $NAME kept" >&2; exit 0; }
+        [ "$status" = Running ] || limactl start --tty=false "$NAME" >/dev/null 2>&1 ||
+          echo "agentbox: cannot start $NAME" >&2
+      fi
+      destroy_vm && echo "agentbox: cleaned up $NAME" >&2
+    ) || true
+  done 3<<<"$orphans"
+}
+
+# New VM (attach skips this: the VM exists)
+if [ -z "$SUB" ]; then
+  clean_orphans
+  [ "$MOUNT" = 1 ] || check_repo
+  if vm_exists agentbox-base; then
+    BUILT="$(limactl list -f '{{.Dir}}' agentbox-base)/agentbox-built"
+    if [ "$TEMPLATE" -nt "$BUILT" ]; then
+      echo "agentbox: warning: $TEMPLATE changed since the base was built; run 'agentbox base'" >&2
+    fi
+    if [ $(($(date +%s) - $(cat "$BUILT" 2>/dev/null || echo 0))) -gt $((7 * 86400)) ]; then
+      echo "agentbox: warning: the base is older than 7 days; run 'agentbox base' for fresh tools" >&2
+    fi
+  else
+    build_base
+  fi
+  trap 'destroy_vm || true' EXIT
+  trap 'exit 1' INT TERM HUP
+  MODE=clone MOUNTS="$CFG_MOUNTS"
+  [ "$MOUNT" = 1 ] && MODE=mount MOUNTS="$CFG_MOUNTS,$PWD:w"
+  limactl clone --tty=false agentbox-base "$NAME" --mount-only "$MOUNTS"
+  printf 'pid=%s\npwd=%s\nmode=%s\nremote=%s\n' "$$" "$PWD" "$MODE" "$REMOTE" \
+    >"$(limactl list -f '{{.Dir}}' "$NAME")/agentbox.meta"
+
+  limactl start --tty=false "$NAME"
+fi
+
+# MOUNT=1 here: new mount-mode VM, or attaching to one
+if [ "$MOUNT" = 1 ]; then
+  cat >&2 <<'EOF'
+agentbox: --mount: project dir is a live 2-way 9p mount.
+  - slow file I/O (installs, builds, git on big repos), no SQLite WAL, flaky file watchers
+  - the VM can plant things your host or the next VM will run: .git/hooks, .git/config,
+    node_modules, .envrc, .vscode/, build scripts. Review before running anything on the host.
+  Prefer the default clone mode for untrusted work.
+EOF
+fi
+
+if [ "$MOUNT" = 0 ] && [ -z "$SUB" ]; then
+  vm_sh '
+    sudo mkdir -p "$1" && sudo chown "$(id -u):$(id -g)" "$1"
+    cd "$1"
+    git init -q -b agentbox-init
+    if [ -n "$2" ]; then git config user.name "$2"; fi
+    if [ -n "$3" ]; then git config user.email "$3"; fi
+  ' sh "$PWD" "$(git config user.name || true)" "$(git config user.email || true)"
+  git remote add "$REMOTE" "ssh://lima-$NAME$PWD"
+  vm_git push -q "$REMOTE" --all
+  vm_sh 'git -C "$1" checkout -q "$2"' sh "$PWD" "$BRANCH"
+fi
+
+limactl copy "$TMUX_CONF" "$NAME:.tmux.conf.agentbox"
+
+limactl shell "$NAME" sh -ec '
+  mv -f "$HOME/.tmux.conf.agentbox" "$HOME/.tmux.conf"
+  if tmux list-sessions >/dev/null 2>&1; then
+    tmux source-file "$HOME/.tmux.conf"
+  fi
+'
+
+# Only KEY=value lines from this file are passed into the VM; nothing else from the host env.
+ENV_FILE="${AGENTBOX_ENV:-$HOME/.config/agentbox/env}"
+VARS=()
+[ -f "$ENV_FILE" ] && mapfile -t VARS < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE")
+
+RUN=(env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-xterm}"
+  "${VARS[@]}"
+  limactl shell --preserve-env --workdir "$PWD" "$NAME" "$@")
+# no exec, so the EXIT trap deletes the VM (none when attached to a live VM)
+rc=0
+"${RUN[@]}" || rc=$?
+exit "$rc"

@@ -1,0 +1,64 @@
+minimumLimaVersion: 2.0.0
+
+# Ubuntu LTS + rootless Docker running inside the VM (no host docker socket).
+# Mounts are set by `agentbox`: the project dir + ~/.config/agentbox/<agent> dirs; no home mount.
+base:
+- template:docker
+
+cpus: 6
+memory: 12GiB
+disk: 60GiB
+
+# Don't copy the caller's proxy env into the guest; in a nested VM a host.lima.internal proxy would
+# point at the outer VM, which has no proxy.
+propagateProxyEnv: false
+
+provision:
+- mode: system
+  script: |
+    set -eux -o pipefail
+    # Provision scripts run on every boot; clones of the base skip the installs. The marker is written
+    # only after every install below succeeded; 'agentbox base' checks it.
+    [ -e /var/lib/agentbox/installed ] && exit 0
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y git curl build-essential ripgrep jq unzip tmux \
+      nodejs npm \
+      python3 python3-pip python3-venv \
+      golang-go \
+      openjdk-25-jdk maven \
+      dotnet-sdk-10.0 \
+      qemu-system-x86 qemu-utils ovmf shellcheck
+    # Lima, for nested VMs (developing agentbox inside agentbox); pinned, set it to your host's 'limactl --version'
+    curl -fsSL "https://github.com/lima-vm/lima/releases/download/v2.2.1/lima-2.2.1-Linux-$(uname -m).tar.gz" |
+      tar -C /usr/local -xz
+    # Agent CLIs
+    npm install -g @github/copilot @anthropic-ai/claude-code opencode-ai @earendil-works/pi-coding-agent
+    # uv/uvx for Python-based MCP servers
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+    mkdir -p /var/lib/agentbox
+    touch /var/lib/agentbox/installed
+# Link the host-mounted agent config dirs to their default guest paths
+- mode: user
+  script: |
+    set -eux -o pipefail
+    ln -sfn "{{.Param.configDir}}/copilot" ~/.copilot
+    ln -sfn "{{.Param.configDir}}/claude" ~/.claude
+    ln -sfn "{{.Param.configDir}}/pi" ~/.pi
+    mkdir -p ~/.config
+    ln -sfn "{{.Param.configDir}}/opencode" ~/.config/opencode
+    # SQLite (WAL) doesn't work on 9p: keep Copilot's DB/session state on the VM disk
+    mkdir -p ~/.local/state/copilot/session-state ~/.local/state/copilot/logs
+    for f in session-store.db session-state logs; do
+      [ -L ~/.copilot/$f ] || ln -s ~/.local/state/copilot/$f ~/.copilot/$f
+    done
+    # Nested Lima: /dev/kvm access; inner VMs small enough to fit in this one, with a guest home that
+    # differs from this VM's /home/<user>.guest (Lima rejects mounts at its reserved guest home)
+    if getent group kvm >/dev/null && ! id -nG | grep -qw kvm; then sudo usermod -aG kvm "$(id -un)"; fi
+    mkdir -p ~/.lima/_config
+    [ -e ~/.lima/_config/override.yaml ] ||
+      printf 'cpus: 4\nmemory: 6GiB\nuser:\n  home: /home/{{"{{"}}.User{{"}}"}}.nested\n' >~/.lima/_config/override.yaml
+
+param:
+  # Host path of ~/.config/agentbox, passed by agentbox (--param configDir=...)
+  configDir: ""
